@@ -1,0 +1,153 @@
+name: Migration Validation
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to validate'
+        required: true
+        type: choice
+        options:
+          - dev
+          - staging
+          - prod
+      validation_type:
+        description: 'Type of validation to run'
+        required: true
+        type: choice
+        options:
+          - quick
+          - full
+          - checksum
+          - dms
+
+env:
+  AWS_REGION: us-east-1
+  PYTHON_VERSION: '3.11'
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  validate:
+    name: Validate Migration - ${{ github.event.inputs.environment }}
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.environment }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r scripts/requirements.txt
+        working-directory: .
+
+      - name: Get secrets from Secrets Manager
+        id: secrets
+        run: |
+          # Fetch database credentials from Secrets Manager
+          SOURCE_SECRET=$(aws secretsmanager get-secret-value \
+            --secret-id db-migration/${{ github.event.inputs.environment }}/source \
+            --query SecretString --output text)
+          TARGET_SECRET=$(aws secretsmanager get-secret-value \
+            --secret-id db-migration/${{ github.event.inputs.environment }}/target \
+            --query SecretString --output text)
+          DMS_SECRET=$(aws secretsmanager get-secret-value \
+            --secret-id db-migration/${{ github.event.inputs.environment }}/dms \
+            --query SecretString --output text)
+
+          # Export as environment variables (masked)
+          echo "::add-mask::$(echo $SOURCE_SECRET | jq -r '.password')"
+          echo "::add-mask::$(echo $TARGET_SECRET | jq -r '.password')"
+
+          echo "SOURCE_HOST=$(echo $SOURCE_SECRET | jq -r '.host')" >> $GITHUB_ENV
+          echo "SOURCE_PORT=$(echo $SOURCE_SECRET | jq -r '.port')" >> $GITHUB_ENV
+          echo "SOURCE_NAME=$(echo $SOURCE_SECRET | jq -r '.database')" >> $GITHUB_ENV
+          echo "SOURCE_USERNAME=$(echo $SOURCE_SECRET | jq -r '.username')" >> $GITHUB_ENV
+          echo "SOURCE_PASSWORD=$(echo $SOURCE_SECRET | jq -r '.password')" >> $GITHUB_ENV
+
+          echo "TARGET_HOST=$(echo $TARGET_SECRET | jq -r '.host')" >> $GITHUB_ENV
+          echo "TARGET_PORT=$(echo $TARGET_SECRET | jq -r '.port')" >> $GITHUB_ENV
+          echo "TARGET_NAME=$(echo $TARGET_SECRET | jq -r '.database')" >> $GITHUB_ENV
+          echo "TARGET_USERNAME=$(echo $TARGET_SECRET | jq -r '.username')" >> $GITHUB_ENV
+          echo "TARGET_PASSWORD=$(echo $TARGET_SECRET | jq -r '.password')" >> $GITHUB_ENV
+
+          echo "DMS_TASK_ARN=$(echo $DMS_SECRET | jq -r '.task_arn')" >> $GITHUB_ENV
+          echo "DMS_INSTANCE_ARN=$(echo $DMS_SECRET | jq -r '.instance_arn')" >> $GITHUB_ENV
+
+      - name: Run Validation
+        id: validation
+        run: |
+          # Map validation type to CLI flags
+          case "${{ github.event.inputs.validation_type }}" in
+            quick) FLAGS="--quick" ;;
+            full) FLAGS="--full" ;;
+            checksum) FLAGS="--checksum" ;;
+            dms) FLAGS="--dms" ;;
+          esac
+
+          python scripts/validation.py $FLAGS --output validation_results.json
+        env:
+          DB_SOURCE_HOST: ${{ env.SOURCE_HOST }}
+          DB_SOURCE_PORT: ${{ env.SOURCE_PORT }}
+          DB_SOURCE_NAME: ${{ env.SOURCE_NAME }}
+          DB_SOURCE_USERNAME: ${{ env.SOURCE_USERNAME }}
+          DB_SOURCE_PASSWORD: ${{ env.SOURCE_PASSWORD }}
+          DB_TARGET_HOST: ${{ env.TARGET_HOST }}
+          DB_TARGET_PORT: ${{ env.TARGET_PORT }}
+          DB_TARGET_NAME: ${{ env.TARGET_NAME }}
+          DB_TARGET_USERNAME: ${{ env.TARGET_USERNAME }}
+          DB_TARGET_PASSWORD: ${{ env.TARGET_PASSWORD }}
+          DMS_REPLICATION_TASK_ARN: ${{ env.DMS_TASK_ARN }}
+          DMS_REPLICATION_INSTANCE_ARN: ${{ env.DMS_INSTANCE_ARN }}
+          DMS_AWS_REGION: ${{ env.AWS_REGION }}
+        continue-on-error: true
+
+      - name: Upload Results
+        uses: actions/upload-artifact@v4
+        with:
+          name: validation-results-${{ github.event.inputs.environment }}
+          path: validation_results.json
+          retention-days: 30
+
+      - name: Generate Summary
+        run: |
+          echo "### Validation Results - ${{ github.event.inputs.environment }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Validation Type:** ${{ github.event.inputs.validation_type }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          if [ -f validation_results.json ]; then
+            PASSED=$(jq '.summary.passed_checks' validation_results.json)
+            FAILED=$(jq '.summary.failed_checks' validation_results.json)
+            TOTAL=$(jq '.summary.total_checks' validation_results.json)
+
+            if [ "$FAILED" -eq 0 ]; then
+              echo "✅ **All checks passed!** ($PASSED/$TOTAL)" >> $GITHUB_STEP_SUMMARY
+            else
+              echo "❌ **Some checks failed** ($PASSED passed, $FAILED failed out of $TOTAL)" >> $GITHUB_STEP_SUMMARY
+              echo "" >> $GITHUB_STEP_SUMMARY
+              echo "**Failed Checks:**" >> $GITHUB_STEP_SUMMARY
+              jq -r '.checks[] | select(.passed == false) | "- \(.name): \(.error // "no details")"' validation_results.json >> $GITHUB_STEP_SUMMARY
+            fi
+          else
+            echo "❌ **Validation script failed to produce results**" >> $GITHUB_STEP_SUMMARY
+          fi
+
+      - name: Fail if validation failed
+        if: steps.validation.outcome == 'failure'
+        run: exit 1

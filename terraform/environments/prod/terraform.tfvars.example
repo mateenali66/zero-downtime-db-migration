@@ -1,0 +1,34 @@
+# Production Environment Configuration
+# Copy this file to terraform.tfvars and fill in the values
+
+project     = "db-migration"
+environment = "prod"
+aws_region  = "us-east-1"
+
+# Network
+vpc_id                      = "vpc-xxxxxxxxxxxxxxxxx"
+source_db_security_group_id = "sg-xxxxxxxxxxxxxxxxx"
+app_security_group_ids      = ["sg-xxxxxxxxxxxxxxxxx"]
+
+# Encryption
+kms_key_alias = "alias/rds-encryption-key"
+
+# Source Database
+source_db_host     = "source-db.xxxxxxxxxx.us-east-1.rds.amazonaws.com"
+source_db_username = "migration_user"
+source_db_password = "CHANGE_ME"  # Use AWS Secrets Manager in production
+
+# Target Database
+database_name          = "myapp"
+aurora_master_username = "postgres"
+aurora_master_password = "CHANGE_ME"  # Use AWS Secrets Manager in production
+
+# Alerting
+alert_emails      = ["oncall@company.com", "dba@company.com"]
+slack_webhook_url = "https://hooks.slack.com/services/xxx/xxx/xxx"
+
+# Additional Tags
+tags = {
+  CostCenter = "platform"
+  Owner      = "dba-team"
+}

@@ -1,0 +1,99 @@
+name: Terraform Apply
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'terraform/**'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy'
+        required: true
+        type: choice
+        options:
+          - dev
+          - staging
+          - prod
+      action:
+        description: 'Action to perform'
+        required: true
+        type: choice
+        options:
+          - plan
+          - apply
+
+env:
+  AWS_REGION: us-east-1
+  TF_VERSION: 1.6.0
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  determine-environments:
+    runs-on: ubuntu-latest
+    outputs:
+      environments: ${{ steps.set-envs.outputs.environments }}
+    steps:
+      - id: set-envs
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            echo "environments=[\"${{ github.event.inputs.environment }}\"]" >> $GITHUB_OUTPUT
+          else
+            # On push to main, only deploy to dev automatically
+            echo "environments=[\"dev\"]" >> $GITHUB_OUTPUT
+          fi
+
+  terraform-apply:
+    name: Apply - ${{ matrix.environment }}
+    needs: determine-environments
+    runs-on: ubuntu-latest
+    environment: ${{ matrix.environment }}
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        environment: ${{ fromJson(needs.determine-environments.outputs.environments) }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init
+        run: terraform init -backend-config=backend-${{ matrix.environment }}.hcl
+        working-directory: terraform/environments/${{ matrix.environment }}
+
+      - name: Terraform Plan
+        id: plan
+        run: terraform plan -no-color -out=tfplan -var-file=terraform.tfvars
+        working-directory: terraform/environments/${{ matrix.environment }}
+
+      - name: Terraform Apply
+        if: |
+          (github.event_name == 'push' && matrix.environment == 'dev') ||
+          (github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'apply')
+        run: terraform apply -no-color -auto-approve tfplan
+        working-directory: terraform/environments/${{ matrix.environment }}
+
+      - name: Save Outputs
+        if: success()
+        run: |
+          terraform output -json > outputs.json
+          echo "### Terraform Outputs - ${{ matrix.environment }}" >> $GITHUB_STEP_SUMMARY
+          echo '```json' >> $GITHUB_STEP_SUMMARY
+          cat outputs.json >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+        working-directory: terraform/environments/${{ matrix.environment }}

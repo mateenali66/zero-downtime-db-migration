@@ -1,0 +1,184 @@
+name: Database Cutover
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to cutover'
+        required: true
+        type: choice
+        options:
+          - dev
+          - staging
+          - prod
+      mode:
+        description: 'Cutover mode'
+        required: true
+        type: choice
+        options:
+          - dry-run
+          - execute
+      skip_validation:
+        description: 'Skip pre-cutover validation'
+        required: false
+        type: boolean
+        default: false
+
+env:
+  AWS_REGION: us-east-1
+  PYTHON_VERSION: '3.11'
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  approval:
+    name: Approve Cutover
+    runs-on: ubuntu-latest
+    if: github.event.inputs.mode == 'execute'
+    environment: ${{ github.event.inputs.environment }}-cutover
+    steps:
+      - name: Cutover Approved
+        run: echo "Cutover approved for ${{ github.event.inputs.environment }}"
+
+  cutover:
+    name: Database Cutover - ${{ github.event.inputs.environment }}
+    needs: [approval]
+    if: always() && (needs.approval.result == 'success' || github.event.inputs.mode == 'dry-run')
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.environment }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r scripts/requirements.txt
+
+      - name: Get secrets from Secrets Manager
+        id: secrets
+        run: |
+          SOURCE_SECRET=$(aws secretsmanager get-secret-value \
+            --secret-id db-migration/${{ github.event.inputs.environment }}/source \
+            --query SecretString --output text)
+          TARGET_SECRET=$(aws secretsmanager get-secret-value \
+            --secret-id db-migration/${{ github.event.inputs.environment }}/target \
+            --query SecretString --output text)
+          DMS_SECRET=$(aws secretsmanager get-secret-value \
+            --secret-id db-migration/${{ github.event.inputs.environment }}/dms \
+            --query SecretString --output text)
+
+          echo "::add-mask::$(echo $SOURCE_SECRET | jq -r '.password')"
+          echo "::add-mask::$(echo $TARGET_SECRET | jq -r '.password')"
+
+          echo "SOURCE_HOST=$(echo $SOURCE_SECRET | jq -r '.host')" >> $GITHUB_ENV
+          echo "SOURCE_PORT=$(echo $SOURCE_SECRET | jq -r '.port')" >> $GITHUB_ENV
+          echo "SOURCE_NAME=$(echo $SOURCE_SECRET | jq -r '.database')" >> $GITHUB_ENV
+          echo "SOURCE_USERNAME=$(echo $SOURCE_SECRET | jq -r '.username')" >> $GITHUB_ENV
+          echo "SOURCE_PASSWORD=$(echo $SOURCE_SECRET | jq -r '.password')" >> $GITHUB_ENV
+
+          echo "TARGET_HOST=$(echo $TARGET_SECRET | jq -r '.host')" >> $GITHUB_ENV
+          echo "TARGET_PORT=$(echo $TARGET_SECRET | jq -r '.port')" >> $GITHUB_ENV
+          echo "TARGET_NAME=$(echo $TARGET_SECRET | jq -r '.database')" >> $GITHUB_ENV
+          echo "TARGET_USERNAME=$(echo $TARGET_SECRET | jq -r '.username')" >> $GITHUB_ENV
+          echo "TARGET_PASSWORD=$(echo $TARGET_SECRET | jq -r '.password')" >> $GITHUB_ENV
+
+          echo "DMS_TASK_ARN=$(echo $DMS_SECRET | jq -r '.task_arn')" >> $GITHUB_ENV
+          echo "DMS_INSTANCE_ARN=$(echo $DMS_SECRET | jq -r '.instance_arn')" >> $GITHUB_ENV
+          echo "SNS_TOPIC_ARN=$(echo $DMS_SECRET | jq -r '.sns_topic_arn')" >> $GITHUB_ENV
+
+      - name: Run Cutover
+        id: cutover
+        run: |
+          # Build command
+          CMD="python scripts/cutover.py"
+
+          if [ "${{ github.event.inputs.mode }}" == "dry-run" ]; then
+            CMD="$CMD --dry-run"
+          else
+            CMD="$CMD --execute"
+          fi
+
+          if [ "${{ github.event.inputs.skip_validation }}" == "true" ]; then
+            CMD="$CMD --skip-validation"
+          fi
+
+          echo "Running: $CMD"
+          $CMD
+        env:
+          DB_SOURCE_HOST: ${{ env.SOURCE_HOST }}
+          DB_SOURCE_PORT: ${{ env.SOURCE_PORT }}
+          DB_SOURCE_NAME: ${{ env.SOURCE_NAME }}
+          DB_SOURCE_USERNAME: ${{ env.SOURCE_USERNAME }}
+          DB_SOURCE_PASSWORD: ${{ env.SOURCE_PASSWORD }}
+          DB_TARGET_HOST: ${{ env.TARGET_HOST }}
+          DB_TARGET_PORT: ${{ env.TARGET_PORT }}
+          DB_TARGET_NAME: ${{ env.TARGET_NAME }}
+          DB_TARGET_USERNAME: ${{ env.TARGET_USERNAME }}
+          DB_TARGET_PASSWORD: ${{ env.TARGET_PASSWORD }}
+          DMS_REPLICATION_TASK_ARN: ${{ env.DMS_TASK_ARN }}
+          DMS_REPLICATION_INSTANCE_ARN: ${{ env.DMS_INSTANCE_ARN }}
+          DMS_AWS_REGION: ${{ env.AWS_REGION }}
+          MIGRATION_SNS_TOPIC_ARN: ${{ env.SNS_TOPIC_ARN }}
+
+      - name: Upload Cutover State
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cutover-state-${{ github.event.inputs.environment }}-${{ github.run_id }}
+          path: cutover_state.json
+          retention-days: 90
+
+      - name: Generate Summary
+        if: always()
+        run: |
+          echo "### Cutover Results - ${{ github.event.inputs.environment }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Mode:** ${{ github.event.inputs.mode }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Triggered by:** @${{ github.actor }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          if [ -f cutover_state.json ]; then
+            PHASE=$(jq -r '.phase' cutover_state.json)
+            if [ "$PHASE" == "complete" ]; then
+              echo "✅ **Cutover completed successfully!**" >> $GITHUB_STEP_SUMMARY
+            else
+              echo "❌ **Cutover ended in phase: $PHASE**" >> $GITHUB_STEP_SUMMARY
+            fi
+
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "**Phases completed:**" >> $GITHUB_STEP_SUMMARY
+            jq -r '.completed_phases[]' cutover_state.json | while read phase; do
+              echo "- ✅ $phase" >> $GITHUB_STEP_SUMMARY
+            done
+
+            if [ "$(jq '.errors | length' cutover_state.json)" -gt 0 ]; then
+              echo "" >> $GITHUB_STEP_SUMMARY
+              echo "**Errors:**" >> $GITHUB_STEP_SUMMARY
+              jq -r '.errors[]' cutover_state.json | while read error; do
+                echo "- ❌ $error" >> $GITHUB_STEP_SUMMARY
+              done
+            fi
+          fi
+
+      - name: Notify on Failure
+        if: failure() && github.event.inputs.mode == 'execute'
+        run: |
+          aws sns publish \
+            --topic-arn "${{ env.SNS_TOPIC_ARN }}" \
+            --subject "ALERT: Database Cutover Failed - ${{ github.event.inputs.environment }}" \
+            --message "Database cutover failed for ${{ github.event.inputs.environment }}. Check GitHub Actions for details: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
